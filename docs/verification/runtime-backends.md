@@ -172,6 +172,48 @@ Valid cleanup removed only the exact task-bound target and left the control wind
 The metadata-only validation covers tmux, Herdr, Zellij, Orca, and cmux before backend dispatch.
 Claude, Codex, OpenCode, Pi, pi-signed, Grok, Kimi, Cursor, and Muse share that backend cleanup boundary; their harness-specific hook files, tokens, transcript bindings, and session-log sidecars are cleaned only after it, so no harness needs a separate endpoint parser.
 
+### Session target syntax
+
+The session-target form firstmate uses when it names a tmux session was verified on 2026-08-14 with tmux 3.4 on Linux 5.15 (WSL2), on a private socket.
+Both halves of the `=<session>:` form were measured against the two ways a session name is otherwise misread.
+
+```sh
+tmux -L "$s" new-session -d -s 0 -n w0
+tmux -L "$s" new-window -dP -F '#{session_name}:#{window_index}' -t '0'   -n probe
+tmux -L "$s" new-window -dP -F '#{session_name}:#{window_index}' -t '=0'  -n probe
+tmux -L "$s" new-window -dP -F '#{session_name}:#{window_index}' -t '0:'  -n probe
+tmux -L "$s" new-window -dP -F '#{session_name}:#{window_index}' -t '=0:' -n probe
+```
+
+Observed output:
+
+```text
+create window failed: index 0 in use
+create window failed: index 0 in use
+0:1
+0:2
+```
+
+A bare numeric session name is read in window-target position as a window index, and the `=` prefix alone does not change that, so only a trailing colon forces session interpretation.
+This is the failure that blocked every spawn while the captain's session carried tmux's own default name `0`, which a bare `tmux` assigns whenever it starts a fresh server.
+
+```sh
+tmux -L "$s" new-session -d -s 01 -n victim      # no session named "0" exists
+tmux -L "$s" new-window -dP -F '#{session_name}:#{window_index}' -t '0:'  -n probe
+tmux -L "$s" new-window -dP -F '#{session_name}:#{window_index}' -t '=0:' -n probe
+```
+
+Observed output:
+
+```text
+01:1
+can't find session: 0
+```
+
+A colon-only target still falls through tmux's prefix lookup, so an absent session resolves to a live prefix-alike one and the window is created in a session firstmate never named; the `=` prefix refuses instead.
+Numeric names make that routine rather than exotic because tmux's own defaults are systematically prefixes of one another.
+`tests/fm-backend-tmux-smoke.test.sh` is the portable regression that pins both halves against real tmux, and `tests/fm-tangle-guard.test.sh` pins the argv firstmate actually issues.
+
 ## Composer classification matrix
 
 The shared composer classifier (`bin/fm-composer-lib.sh`, `fm_composer_classify_screen`) owns every composer shape fleet-wide; each backend contributes only a capture and a capability descriptor.

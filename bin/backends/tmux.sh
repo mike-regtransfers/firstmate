@@ -58,15 +58,45 @@ fm_backend_tmux_send_text_submit() {  # <target> <text> <retries> <enter-sleep> 
   fm_tmux_submit_core "$@"
 }
 
+# Session targeting. This adapter names a session as a tmux target in several
+# places, and every one of them uses the EXACT-MATCH APPEND FORM "=<session>:".
+# Both halves are load-bearing, and neither substitutes for the other (verified
+# empirically against real tmux 3.4):
+#
+#   - The TRAILING COLON forces tmux to read the target as a session. Without
+#     it, a target that happens to look like a window index is taken as one:
+#     when the captain's session carries tmux's own default name (a bare `tmux`
+#     after a machine restart names it "0"), `new-window -t "0"` tries to create
+#     a window at index 0 of the current session and dies with "create window
+#     failed: index 0 in use", which broke EVERY spawn until the session was
+#     renamed by hand. The `=` prefix alone does NOT fix this - `-t "=0"` fails
+#     identically, because it is still parsed in window-target position.
+#   - The `=` PREFIX pins exact session-name matching. A bare or colon-only
+#     target falls back to tmux's prefix then fnmatch lookup, so asking for an
+#     ABSENT session "0" silently resolves to a live session "01" - firstmate
+#     would create the task window in, or read liveness from, a session it never
+#     named. Numeric names make this routine rather than exotic, because tmux's
+#     defaults ("0", "1", ...) are systematically prefixes of one another.
+#
+# So a session target is never spelled bare, never colon-only, and never
+# `=`-only. This is the same exact-match idiom fm_backend_tmux_kill already
+# applies to its window target, so reads and creates are pinned exactly as
+# firmly as the destructive path.
+
 # fm_backend_tmux_container_ensure: reuse the current tmux session when
 # firstmate itself runs inside tmux, else ensure a dedicated detached
 # "firstmate" session exists. Mirrors fm-spawn.sh's container-ensure block;
 # prints the resolved session name.
+#
+# The has-session probe is exact-matched for the reason above: a prefix match
+# against some other "firstmate-*" session would report our own session present
+# when it is not, and the callers below would then work in that stranger's
+# session instead of creating ours.
 fm_backend_tmux_container_ensure() {
   if [ -n "${TMUX:-}" ]; then
     tmux display-message -p '#S'
   else
-    tmux has-session -t firstmate 2>/dev/null || tmux new-session -d -s firstmate
+    tmux has-session -t '=firstmate:' 2>/dev/null || tmux new-session -d -s firstmate
     printf 'firstmate'
   fi
 }
@@ -79,8 +109,10 @@ fm_backend_tmux_container_ensure() {
 #
 # Robustness (fm-spawn tmux window handling under a non-default captain config):
 #   - Capture a STABLE window id with -P -F '#{window_id}', and let tmux append
-#     at the next free index by targeting the session with a trailing colon
-#     ("$ses:"), so a non-default base-index (e.g. base-index 1) cannot collide.
+#     at the next free index by naming the session in the exact-match append
+#     form ("=$ses:", see "Session targeting" above), so neither a non-default
+#     base-index (e.g. base-index 1) nor a numerically-named session can
+#     collide, and a prefix-alike session can never be adopted by mistake.
 #   - PIN the window name by disabling automatic-rename and allow-rename on the
 #     new window: the captain's tmux may rename the window away from fm-<id> once
 #     treehouse cd's into the worktree, which would break name-based targeting.
@@ -88,11 +120,11 @@ fm_backend_tmux_container_ensure() {
 # lost, so worktree discovery cannot fall back to the active client's window.
 fm_backend_tmux_create_task() {  # <session> <window-name> <proj-abs> -> prints window id
   local ses=$1 wname=$2 proj_abs=$3 wid
-  if tmux list-windows -t "$ses" -F '#{window_name}' | grep -qx "$wname"; then
+  if tmux list-windows -t "=$ses:" -F '#{window_name}' | grep -qx "$wname"; then
     echo "error: window $ses:$wname already exists" >&2
     return 1
   fi
-  wid=$(tmux new-window -dP -F '#{window_id}' -t "$ses:" -n "$wname" -c "$proj_abs") || return 1
+  wid=$(tmux new-window -dP -F '#{window_id}' -t "=$ses:" -n "$wname" -c "$proj_abs") || return 1
   tmux set-window-option -t "$wid" automatic-rename off 2>/dev/null || true
   tmux set-window-option -t "$wid" allow-rename off 2>/dev/null || true
   printf '%s\n' "$wid"
@@ -254,7 +286,10 @@ fm_backend_tmux_foreground_argv0s() {  # <target>
 # successful session inventory before its foreground command can be trusted.
 # An omitted window or a definitive missing-session/server response is
 # `missing`; any other inventory or pane read failure is `unreadable`, so a
-# transient tmux problem never licenses a duplicate.
+# transient tmux problem never licenses a duplicate. The inventory names the
+# session in the exact-match form (see "Session targeting" above), so a recorded
+# session that is genuinely gone reports `missing` instead of being answered by
+# whatever prefix-alike session is still running.
 #
 # The verdict combines two independent name sources rather than trusting either
 # alone. Either source naming a verified harness is enough for `alive`, because
@@ -272,7 +307,7 @@ fm_backend_tmux_agent_state() {  # <target>
   esac
   session=${target%%:*}
   window=${target#*:}
-  if windows=$(LC_ALL=C tmux list-windows -t "$session" -F '#{window_name}' 2>&1); then
+  if windows=$(LC_ALL=C tmux list-windows -t "=$session:" -F '#{window_name}' 2>&1); then
     inventory_status=0
   else
     inventory_status=$?

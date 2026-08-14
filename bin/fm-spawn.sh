@@ -1336,16 +1336,19 @@ resolve_muse_binary() {
 # on an OAuth device-code prompt ("Sign in at this page ... Waiting for
 # approval...") waiting for a human who is not there, which would look to
 # supervision like a wedged worker rather than a missing credential.
+# Session targets use the exact-match append form owned by bin/backends/tmux.sh's
+# "Session targeting" comment, so a numerically-named or prefix-alike session
+# cannot answer this probe for a session firstmate never named.
 muse_worker_meta_api_key_present() {
   local session worker_env
   [ "$BACKEND" = tmux ] || return 1
   if [ -n "${TMUX:-}" ]; then
     session=$(tmux display-message -p '#S' 2>/dev/null) || return 1
   else
-    tmux has-session -t firstmate 2>/dev/null || return 1
+    tmux has-session -t '=firstmate:' 2>/dev/null || return 1
     session=firstmate
   fi
-  worker_env=$(tmux show-environment -t "$session" META_API_KEY 2>/dev/null) || return 1
+  worker_env=$(tmux show-environment -t "=$session:" META_API_KEY 2>/dev/null) || return 1
   case "$worker_env" in
     META_API_KEY=?*) return 0 ;;
   esac

@@ -44,6 +44,14 @@ Verify setup by spawning a small task and confirming its `fm-<id>` window appear
 
 ## Current behavior and safety
 
+### Session targeting
+
+Firstmate reuses the tmux session it is already running in, whatever the captain named it, and otherwise creates its own `firstmate` session.
+Every place it then names that session to tmux is spelled as an exact-match session target, so a session whose name looks like a window index is never read as one and a session that is genuinely gone is never answered by a similarly-named live session.
+This matters for tmux's own default names: a bare `tmux` on a fresh server names the session `0`, which a machine restart produces routinely.
+No session is ever renamed on the captain's behalf to work around a name.
+[`verification/runtime-backends.md`](verification/runtime-backends.md#session-target-syntax) records the measured behavior of each target form.
+
 ### Agent liveness probe
 
 A target-existence check proves only that the pane exists.

@@ -169,5 +169,59 @@ state=$(fm_backend_agent_state tmux "$TARGET")
 fm_backend_tmux_kill "$TARGET" || fail "fm_backend_tmux_kill on an already-dead target must stay best-effort (never fail)"
 pass "real tmux: kill removes the window and the readable session inventory authoritatively classifies it missing"
 
+# --- session targeting: numeric names and prefix-alike sessions --------------
+#
+# tmux names a fresh session "0" when a bare `tmux` starts a new server, which is
+# exactly what a machine restart produces, and firstmate then reuses that name.
+# See bin/backends/tmux.sh's "Session targeting" comment for the exact-match
+# append form these cases pin, and why a bare, colon-only, or =-only target each
+# resolves to the wrong thing.
+
+NUMSES="0"
+ALIKESES="01"
+
+# 1. A numerically-named session must not have its name read as a window index:
+#    the append form has to land the task window next to the session's existing
+#    window 0 rather than colliding with it.
+tmux new-session -d -s "$NUMSES" -x 200 -y 50 \
+  || fail "real tmux: could not create the numerically-named session"
+numwin_err=$(fm_backend_tmux_create_task "$NUMSES" "fm-num-append" "$HOME" 2>&1 >/dev/null) \
+  || fail "fm_backend_tmux_create_task must create a window in a numerically-named session: $numwin_err"
+tmux list-windows -t "=$NUMSES:" -F '#{window_name}' | grep -qx "fm-num-append" \
+  || fail "the task window did not land in the numerically-named session"
+numstate=$(fm_backend_agent_state tmux "$NUMSES:fm-num-append")
+[ "$numstate" != missing ] \
+  || fail "the liveness inventory could not see a window that really exists in the numerically-named session"
+pass "real tmux: a numerically-named session takes a task window without its name being read as a window index"
+
+# 2. An ABSENT session must never be answered by a prefix-alike live session.
+#    With "$NUMSES" gone and "$ALIKESES" running, a non-exact target resolves to
+#    "$ALIKESES" and firstmate creates the task window in a session it never
+#    named - silently, in a stranger's session.
+tmux kill-session -t "=$NUMSES:" \
+  || fail "real tmux: could not remove the numerically-named session"
+tmux has-session -t "=$NUMSES:" 2>/dev/null \
+  && fail "real tmux: the numerically-named session outlived its kill"
+tmux new-session -d -s "$ALIKESES" -x 200 -y 50 \
+  || fail "real tmux: could not create the prefix-alike session"
+
+if fm_backend_tmux_create_task "$NUMSES" "fm-num-nosession" "$HOME" >/dev/null 2>&1; then
+  fail "fm_backend_tmux_create_task must refuse an absent session, not fall back to a prefix-alike one"
+fi
+if tmux list-windows -a -F '#{session_name}:#{window_name}' | grep -q ':fm-num-nosession$'; then
+  fail "fm_backend_tmux_create_task created the task window in a session firstmate never named"
+fi
+pass "real tmux: an absent session refuses task creation instead of adopting a prefix-alike live session"
+
+# 3. The same substitution must not reach the recovery-grade liveness verdict.
+#    "$ALIKESES" carries a window with the recorded name, so a non-exact
+#    inventory reports that stranger's pane as this task's endpoint.
+tmux new-window -d -t "=$ALIKESES:" -n "fm-num-alike" \
+  || fail "real tmux: could not seed the prefix-alike session's window"
+alikestate=$(fm_backend_agent_state tmux "$NUMSES:fm-num-alike")
+[ "$alikestate" = missing ] \
+  || fail "an absent session must classify missing, not be answered by a prefix-alike session's identically-named window (got '$alikestate')"
+pass "real tmux: the liveness inventory reports an absent session missing rather than reading a prefix-alike session"
+
 cleanup_all
 trap - EXIT
