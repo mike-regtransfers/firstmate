@@ -58,6 +58,15 @@
 # watcher. NEVER `pkill -f
 # bin/fm-watch.sh`: that pattern matches every firstmate home's watcher
 # (secondmate homes run the same script) and would kill siblings.
+#
+# --stop: the same home-scoped stop, without arming anything after it. This is
+# the ONE owner of stopping a watcher, shared with --restart, so the deliberate
+# clean shutdown (bin/fm-shutdown.sh) cannot grow a second stop mechanism with
+# weaker home scoping. It is idempotent and honest, printing exactly one line:
+#   watcher: stopped pid=<N>                  - this home's watcher exited
+#   watcher: none running                     - nothing to stop
+#   watcher: FAILED - <what could not be stopped>
+# and exiting non-zero only on that last case.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -388,6 +397,7 @@ handling_watcher_pid=
 case "${1:-}" in
   ''|arm|--arm) mode=arm ;;
   --restart) mode=restart ;;
+  --stop) mode=stop ;;
   --handling-delivered)
     mode=handling-delivered
     handling_generation=${2:-}
@@ -397,7 +407,7 @@ case "${1:-}" in
     case "$handling_watcher_pid" in ''|*[!0-9]*) echo "watcher: invalid successor watcher pid" >&2; exit 2 ;; esac
     [ "$#" -eq 4 ] || { echo "watcher: unexpected handling delivery arguments" >&2; exit 2; }
     ;;
-  *) echo "usage: $(basename "$0") [--restart | --handling-delivered GENERATION --watcher-pid PID]" >&2; exit 2 ;;
+  *) echo "usage: $(basename "$0") [--restart | --stop | --handling-delivered GENERATION --watcher-pid PID]" >&2; exit 2 ;;
 esac
 
 if [ "$mode" = handling-delivered ]; then
@@ -407,8 +417,10 @@ if [ "$mode" = handling-delivered ]; then
   exit $?
 fi
 
-if [ "$mode" = restart ]; then
+if [ "$mode" = restart ] || [ "$mode" = stop ]; then
   # Home-scoped stop: only the watcher pid recorded in THIS home's lock.
+  stopped_pid=
+  stop_failure=
   lock_pid=$(cat "$WATCH_LOCK/pid" 2>/dev/null || true)
   if fm_pid_alive "$lock_pid"; then
     if fm_watcher_lock_matches_pid "$STATE" "$WATCH" "$lock_pid" "$FM_HOME"; then
@@ -416,17 +428,46 @@ if [ "$mode" = restart ]; then
       # Wait for it to actually exit before relaunching, so the fresh watcher
       # either takes a released lock or reclaims a now-dead-pid stale lock instead
       # of seeing the dying one as a live holder and no-opping.
+      # --restart keeps its short bound because it does not need the old process
+      # gone: the fresh child steals a dead-pid lock either way. --stop DOES need
+      # it gone, because that is the whole verdict it reports, and a watcher
+      # blocked in its poll sleep only runs its exit trap when that sleep returns
+      # - so it waits past a full poll interval instead of racing it.
+      stop_deadline=50
+      if [ "$mode" = stop ]; then
+        stop_deadline=$(( ${FM_WATCH_STOP_TIMEOUT:-30} * 10 ))
+        [ "$stop_deadline" -gt 0 ] 2>/dev/null || stop_deadline=300
+      fi
       i=0
-      while [ "$i" -lt 50 ] && fm_pid_alive "$lock_pid"; do
+      while [ "$i" -lt "$stop_deadline" ] && fm_pid_alive "$lock_pid"; do
         sleep 0.1
         i=$((i + 1))
       done
+      if fm_pid_alive "$lock_pid"; then
+        stop_failure="this home's watcher pid $lock_pid did not exit"
+      else
+        stopped_pid=$lock_pid
+      fi
     else
       if ! clear_stale_recorded_watcher_lock; then
         echo "watcher: FAILED - stale watcher recovery state could not be persisted" >&2
         exit 1
       fi
+      # The live pid is not this home's watcher (a recycled pid), so it is not
+      # ours to signal; only its stale lock evidence was cleared.
     fi
+  fi
+  if [ "$mode" = stop ]; then
+    if [ -n "$stop_failure" ]; then
+      echo "watcher: FAILED - $stop_failure" >&2
+      exit 1
+    fi
+    if [ -n "$stopped_pid" ]; then
+      echo "watcher: stopped pid=$stopped_pid"
+    else
+      echo "watcher: none running"
+    fi
+    exit 0
   fi
 fi
 

@@ -44,9 +44,12 @@
 #   5. read-once contract - the do-not-re-read contract covering every source
 #                       represented by the two digests below.
 #   6. fleet digest   - a compact data/backlog.md identity/metadata listing,
-#                       every state/*.meta, a bounded state/*.status tail,
+#                       this home's clean-shutdown record when one exists (ahead
+#                       of the endpoint lines it explains, then retired once
+#                       reported; bin/fm-shutdown-lib.sh owns it), every
+#                       state/*.meta, a bounded state/*.status tail,
 #                       state/.afk, and a cheap per-task endpoint-liveness read:
-#                       read-only, always runs.
+#                       read-only apart from that retirement, always runs.
 #   7. network checks - the result of the deferred network stage started back at
 #                       step 1, harvested WITHOUT waiting for it.
 #   8. context digest - data/projects.md, data/secondmates.md, data/captain.md,
@@ -335,6 +338,8 @@ PRIMARY_HARNESS=$("$SCRIPT_DIR/fm-harness.sh" 2>/dev/null || printf unknown)
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 # shellcheck source=bin/fm-line-cap-lib.sh
 . "$SCRIPT_DIR/fm-line-cap-lib.sh"
+# shellcheck source=bin/fm-shutdown-lib.sh
+. "$SCRIPT_DIR/fm-shutdown-lib.sh"
 
 # One tasks-axi compatibility verdict per session start. The probe costs three
 # tasks-axi subprocesses and this digest needs the same answer twice - here for
@@ -513,6 +518,57 @@ print_backlog_compact() {
   else
     printf 'ABSENT\n'
   fi
+}
+
+# The clean-shutdown record, reported HERE - ahead of the per-task endpoint
+# lines below - because a dead endpoint that a recorded clean shutdown explains
+# must never be read as a crash, and the endpoint line itself is not trustworthy
+# enough to lead with (it can still report `alive` after a session server dies).
+# With no record this prints NOTHING at all, so a home that has never shut down
+# cleanly gets the same digest it always did.
+# bin/fm-shutdown-lib.sh owns the record, the staleness rule, and the
+# supersession rule; this only renders the scan it already performed.
+print_clean_shutdown_record() {
+  local age='' open_prs
+  subsection "Clean shutdown record"
+  if [ "$FM_SHUTDOWN_USABLE" -ne 1 ]; then
+    printf 'present but unusable (%s) - treat this home as if no clean shutdown were recorded.\n' \
+      "${FM_SHUTDOWN_PROBLEM:-unreadable}"
+    return 0
+  fi
+  case "$FM_SHUTDOWN_AGE" in
+    ''|*[!0-9]*) ;;
+    *) age=$(printf ', %sh %sm ago' "$((FM_SHUTDOWN_AGE / 3600))" "$(((FM_SHUTDOWN_AGE % 3600) / 60))") ;;
+  esac
+  printf 'recorded %s%s, verdict: %s, %s task(s)\n' \
+    "$FM_SHUTDOWN_RECORDED_AT" "$age" "$FM_SHUTDOWN_VERDICT" \
+    "$(printf '%s\n' "$FM_SHUTDOWN_ROWS" | grep -c . || true)"
+  if [ "$FM_SHUTDOWN_SUPERSEDED" -eq 1 ]; then
+    # Nothing below this line is reported for a superseded record, including its
+    # per-task lines and its recorded PRs: a record that no longer describes the
+    # fleet must not be half-believed.
+    printf 'SUPERSEDED: work was dispatched after it was written (%s), so it no longer\n' "$FM_SHUTDOWN_NEW"
+    printf 'describes this fleet, and nothing it recorded is reported here.\n'
+    return 0
+  fi
+  if [ "$FM_SHUTDOWN_VERDICT" = clean ]; then
+    printf 'This home was shut down deliberately with every task verified stable, so a dead\n'
+    printf 'endpoint below is the expected state after the machine restarted, not a crash.\n'
+  else
+    printf 'The last shutdown was NOT clean. The per-task lines below carry each reason;\n'
+    printf 'anything recorded not clean may have lost work and needs checking first.\n'
+  fi
+  [ -z "$FM_SHUTDOWN_STALE" ] || printf 'STALE for: %s - those local copies changed after the record, so nothing it says about them holds.\n' "$FM_SHUTDOWN_STALE"
+  [ -z "$FM_SHUTDOWN_GONE" ] || printf 'Recorded but no longer in flight (cleaned up since): %s\n' "$FM_SHUTDOWN_GONE"
+  open_prs=$(fm_shutdown_open_prs)
+  if [ -n "$open_prs" ]; then
+    printf '\nWaiting on the captain (as of the record; not re-checked here):\n'
+    printf '%s\n' "$open_prs" | while IFS="$(printf '\t')" read -r url task_id pr_state; do
+      [ -n "$url" ] || continue
+      printf '  %s  (%s, %s)\n' "$url" "$task_id" "$pr_state"
+    done
+  fi
+  return 0
 }
 
 print_status_tail() {
@@ -787,6 +843,12 @@ stage fleet-state
 section "FLEET STATE"
 print_backlog_compact "$DATA/backlog.md" "data/backlog.md"
 
+CLEAN_SHUTDOWN_PRESENT=0
+if fm_shutdown_record_scan "$STATE" "$FM_HOME"; then
+  CLEAN_SHUTDOWN_PRESENT=1
+  print_clean_shutdown_record
+fi
+
 subsection "Work under way (state/*.meta)"
 META_FOUND=0
 for meta in "$STATE"/*.meta; do
@@ -795,6 +857,12 @@ for meta in "$STATE"/*.meta; do
   id=$(basename "$meta" .meta)
   printf '\n--- %s ---\n' "$id"
   cat "$meta"
+
+  if [ "$CLEAN_SHUTDOWN_PRESENT" -eq 1 ] && [ "$FM_SHUTDOWN_USABLE" -eq 1 ] \
+    && [ "$FM_SHUTDOWN_SUPERSEDED" -eq 0 ]; then
+    shutdown_line=$(fm_shutdown_task_line "$id") \
+      && printf 'clean-shutdown: %s\n' "$shutdown_line"
+  fi
 
   window=$(fm_meta_get "$meta" window)
   target=$(fm_backend_target_of_meta "$meta")
@@ -817,6 +885,24 @@ for meta in "$STATE"/*.meta; do
   fi
 done
 [ "$META_FOUND" -eq 1 ] || printf '(none)\n'
+
+# The record exists to explain the gap between a deliberate shutdown and this
+# digest, so reporting it is also what consumes it. Retiring it here, AFTER both
+# its summary and every per-task line have been emitted, is what returns the home
+# to ordinary supervision: while it exists, the shared supervision predicate
+# treats the fleet as at rest and no turn-end guard asks for a watcher. A
+# read-only session retires nothing (it holds no mutation authority), and a
+# digest truncated before this point leaves the record for the next start.
+if [ "$CLEAN_SHUTDOWN_PRESENT" -eq 1 ] && [ "$READ_ONLY" -eq 0 ]; then
+  if fm_shutdown_record_retire "$STATE"; then
+    printf '\nThat clean-shutdown record is now retired: it has been reported, so ordinary\n'
+    printf 'supervision applies again from here and every task above needs a live watcher\n'
+    printf 'or cleanup as usual.\n'
+  else
+    printf '\nCLEAN_SHUTDOWN_RETIRE: failed - the record above could not be removed, so it\n'
+    printf 'will be reported again and this home stays treated as at rest until it is.\n'
+  fi
+fi
 
 subsection "Orphan status logs (state/*.status without matching .meta)"
 ORPHAN_STATUS_FOUND=0

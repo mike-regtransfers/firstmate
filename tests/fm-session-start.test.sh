@@ -2397,6 +2397,162 @@ EOF
   pass "session start rejects Pi loaded markers from previous sessions"
 }
 
+# --- clean-shutdown record ---------------------------------------------------
+# The record is built by the real bin/fm-shutdown.sh over a real task worktree,
+# so these cases pin what the digest does with a genuine record rather than with
+# a hand-written imitation of one.
+
+# prepare_clean_shutdown <name>: a world whose home holds one clean, pushed task
+# and the record a real clean shutdown wrote for it.
+# Echoes "<root>|<home>|<fakebin>|<worktree>".
+prepare_clean_shutdown() {
+  local name=$1 rec root home fakebin proj wt
+  rec=$(new_world "$name")
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  proj="$TMP_ROOT/$name/proj"
+  wt="$TMP_ROOT/$name/wt-feat-alpha"
+  git init -q -b main "$proj"
+  printf 'base\n' > "$proj/base.txt"
+  git -C "$proj" add base.txt
+  git -C "$proj" commit -qm base
+  git clone -q --bare "$proj" "$proj.git"
+  git -C "$proj" remote add origin "file://$proj.git"
+  git -C "$proj" push -q origin main
+  git -C "$proj" worktree add -q -b fm/feat-alpha "$wt"
+  printf 'work\n' > "$wt/work.txt"
+  git -C "$wt" add work.txt
+  git -C "$wt" commit -qm work
+  git -C "$wt" push -q -u origin fm/feat-alpha
+  fm_write_meta "$home/state/feat-alpha.meta" \
+    "worktree=$wt" "project=$proj" "harness=claude" "kind=ship" \
+    "mode=no-mistakes" "yolo=off" "pr=https://github.com/o/r/pull/11"
+  env -u CLAUDECODE -u PI_CODING_AGENT -u FM_PI_HARNESS -u GROK_AGENT \
+    FM_HOME="$home" FM_ROOT_OVERRIDE="$root" PATH="$fakebin:$BASE_PATH" \
+    "$ROOT/bin/fm-shutdown.sh" >/dev/null \
+    || fail "the fixture clean shutdown did not succeed"
+  assert_present "$home/state/.clean-shutdown" "the fixture clean shutdown wrote no record"
+  printf '%s|%s|%s|%s\n' "$root" "$home" "$fakebin" "$wt"
+}
+
+fleet_state_subsections() {  # <digest>
+  printf '%s\n' "$1" \
+    | awk '/^FLEET STATE$/ { f = 1 } /^NETWORK CHECKS$/ { f = 0 } f' \
+    | grep -B1 '^-\{80\}$' | grep -v '^-\{80\}$' | grep -v '^--$'
+}
+
+test_clean_shutdown_record_explains_dead_endpoints_then_retires() {
+  local rec root home fakebin wt out again
+  rec=$(prepare_clean_shutdown clean-shutdown-record)
+  IFS='|' read -r root home fakebin wt <<EOF
+$rec
+EOF
+
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+
+  assert_contains "$out" "Clean shutdown record" "the digest did not report the clean-shutdown record"
+  assert_contains "$out" "verdict: clean, 1 task(s)" "the record summary did not carry its verdict and row count"
+  assert_contains "$out" "not a crash" \
+    "the digest did not say that a dead endpoint under this record is the expected state"
+  assert_contains "$out" "clean-shutdown: stable at shutdown" \
+    "the per-task line beside the endpoint read is missing"
+  assert_contains "$out" "record still matches this local copy" \
+    "a matching fingerprint was not reported as matching"
+  assert_contains "$out" "https://github.com/o/r/pull/11" \
+    "the record's PR waiting on the captain was not surfaced"
+
+  # The record must be reported BEFORE the endpoint line it explains, because a
+  # dead endpoint read first is exactly what gets mistaken for a crash.
+  local record_at endpoint_at
+  record_at=$(printf '%s\n' "$out" | grep -n 'clean-shutdown: ' | head -1 | cut -d: -f1)
+  endpoint_at=$(printf '%s\n' "$out" | grep -n '^endpoint: ' | head -1 | cut -d: -f1)
+  [ -n "$record_at" ] && [ -n "$endpoint_at" ] && [ "$record_at" -lt "$endpoint_at" ] \
+    || fail "the clean-shutdown line does not precede the endpoint line ($record_at vs $endpoint_at)"
+
+  # Reporting consumes it: ordinary supervision applies again from here.
+  assert_contains "$out" "now retired" "the digest did not report retiring the record it just consumed"
+  assert_absent "$home/state/.clean-shutdown" "the reported record was not retired"
+  again=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+  assert_not_contains "$again" "Clean shutdown record" "a retired record was reported a second time"
+
+  pass "a clean-shutdown record explains dead endpoints ahead of the endpoint lines, then is retired once reported"
+}
+
+test_clean_shutdown_record_reports_a_moved_worktree_as_stale() {
+  local rec root home fakebin wt out
+  rec=$(prepare_clean_shutdown clean-shutdown-stale)
+  IFS='|' read -r root home fakebin wt <<EOF
+$rec
+EOF
+  # The task moved on after the record was written: one edit is enough, which is
+  # the point of keeping the dirty count in the fingerprint.
+  printf 'later edit\n' >> "$wt/work.txt"
+
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+
+  assert_contains "$out" "STALE for: feat-alpha" "a moved local copy was not reported stale in the summary"
+  assert_contains "$out" "STALE: this local copy has changed since the record" \
+    "the per-task line did not disown a record that no longer matches"
+  assert_not_contains "$out" "record still matches this local copy" \
+    "a moved local copy was still reported as matching"
+
+  pass "a task whose local copy moved on after the record is reported stale rather than believed"
+}
+
+test_clean_shutdown_record_superseded_by_new_work_reports_nothing_it_recorded() {
+  local rec root home fakebin wt out
+  rec=$(prepare_clean_shutdown clean-shutdown-superseded)
+  IFS='|' read -r root home fakebin wt <<EOF
+$rec
+EOF
+  # Work dispatched after the record: it no longer describes this fleet at all.
+  fm_write_meta "$home/state/new-delta.meta" "worktree=$wt" "kind=ship"
+
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+
+  assert_contains "$out" "SUPERSEDED: work was dispatched after it was written (new-delta)" \
+    "a record with untracked in-flight work was not reported superseded"
+  assert_not_contains "$out" "clean-shutdown: stable at shutdown" \
+    "a superseded record still reported its per-task verdicts"
+  # The task's own metadata still prints its pr= line; what must not appear is
+  # the record's own claim about it.
+  assert_not_contains "$out" "Waiting on the captain" \
+    "a superseded record still reported the PRs it recorded"
+
+  pass "a superseded record is reported as superseded and nothing it recorded is believed"
+}
+
+test_no_clean_shutdown_record_changes_nothing() {
+  local rec root home fakebin out subsections expected
+  rec=$(new_world no-shutdown-record)
+  IFS='|' read -r root home fakebin <<EOF
+$rec
+EOF
+  make_fake_toolchain "$fakebin"
+  make_fake_ps_claude "$fakebin"
+  make_fake_tmux "$fakebin" "fm-sess:live"
+  printf 'window=fm-sess:live\nkind=ship\n' > "$home/state/task-a.meta"
+  printf 'working: step 1\n' > "$home/state/task-a.status"
+
+  out=$(run_session_start "$home" "$root" "$fakebin:$BASE_PATH")
+
+  # A home that has never shut down cleanly must see the digest it always saw:
+  # no section, no per-task line, no retirement note, and the fleet-state
+  # subsection sequence unchanged.
+  assert_not_contains "$out" "Clean shutdown record" "an absent record still produced a section"
+  assert_not_contains "$out" "clean-shutdown:" "an absent record still annotated a task"
+  assert_not_contains "$out" "now retired" "an absent record still produced a retirement note"
+  subsections=$(fleet_state_subsections "$out")
+  expected=$(printf 'data/backlog.md\nWork under way (state/*.meta)\nOrphan status logs (state/*.status without matching .meta)\nAFK\n')
+  [ "$subsections" = "$expected" ] \
+    || fail "the fleet-state subsections changed with no record present:"$'\n'"--- got ---"$'\n'"$subsections"$'\n'"--- want ---"$'\n'"$expected"
+
+  pass "a home with no clean-shutdown record gets exactly the digest it got before the record existed"
+}
+
 test_context_digest_absent_empty_present
 test_lock_refusal_read_only_path
 test_lock_write_failure_read_only_path
@@ -2444,5 +2600,10 @@ test_read_only_pi_compact_refreshes_against_its_own_session_identity
 test_codex_unreachable_reset_sources_do_not_claim_instruction_refresh
 test_agents_baseline_requires_sha256_and_successful_completion
 test_reemit_keeps_repair_ownership_with_the_lock_holder
+
+test_clean_shutdown_record_explains_dead_endpoints_then_retires
+test_clean_shutdown_record_reports_a_moved_worktree_as_stale
+test_clean_shutdown_record_superseded_by_new_work_reports_nothing_it_recorded
+test_no_clean_shutdown_record_changes_nothing
 
 echo "# fm-session-start.test.sh: all assertions passed"

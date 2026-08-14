@@ -12,6 +12,19 @@
 # live watcher process means per supervision model. The status fields here retain
 # the beacon-age details used in their messages.
 
+# A deliberate clean shutdown is the one at-rest state in which in-flight work
+# is NOT expected to progress, so it is the one state in which supervision is
+# not needed despite live metadata. bin/fm-shutdown-lib.sh owns that predicate
+# and everything it depends on; this file only consults it.
+# Sourced only if present: this library runs inside turn-end hooks, where a
+# partial checkout must cost the at-rest exception rather than break the guard
+# that keeps a turn from ending blind. Losing it leaves supervision REQUIRED,
+# which is the safe direction.
+if [ -r "$(dirname -- "${BASH_SOURCE[0]}")/fm-shutdown-lib.sh" ]; then
+  # shellcheck source=bin/fm-shutdown-lib.sh
+  . "$(dirname -- "${BASH_SOURCE[0]}")/fm-shutdown-lib.sh"
+fi
+
 # Portable mtime; Linux stat lacks -f, macOS stat lacks -c.
 fm_sup_stat_mtime() {
   if [ "$(uname)" = Darwin ]; then
@@ -27,7 +40,11 @@ fm_sup_stat_mtime() {
 #   FM_SUP_SOURCES        count of registered process-to-event sources
 #   FM_SUP_NEEDED         true/false - in-flight work, an X-mode relay poll, or a
 #                         registered event source (a source is a wait on an
-#                         external process, not a task, so it has no metadata)
+#                         external process, not a task, so it has no metadata),
+#                         unless this home is at rest under a clean-shutdown
+#                         record (see below)
+#   FM_SUP_AT_REST        true/false - a current clean-shutdown record turned the
+#                         verdict above from true to false
 #   FM_SUP_WATCHER_FRESH  true/false - a watcher beacon within the grace window
 #   FM_SUP_BEACON_DESC    human-readable beacon age, for banners ("never" if absent)
 #   FM_SUP_QUEUE_PENDING  true/false - state/.wake-queue has unread records
@@ -54,6 +71,24 @@ fm_supervision_status() {
     || [ -f "$state/x-watch.check.sh" ] \
     || [ "$FM_SUP_SOURCES" -gt 0 ]; then
     FM_SUP_NEEDED=true
+  fi
+
+  # One exception, and it costs a single [ -f ] test in a home that has no
+  # clean-shutdown record: this home was deliberately shut down with every task
+  # verified stable, so nothing is expected to progress until a session takes
+  # the helm again. Without this, a recorded clean shutdown would be fought by
+  # the very turn-end guards that exist to stop a blind turn - the session could
+  # not end. bin/fm-shutdown-lib.sh owns the rule, including what makes a record
+  # stale or superseded, and fails closed so anything it cannot verify leaves
+  # supervision required.
+  # shellcheck disable=SC2034 # Read by callers after sourcing.
+  FM_SUP_AT_REST=false
+  if [ "$FM_SUP_NEEDED" = true ] \
+    && command -v fm_shutdown_at_rest >/dev/null 2>&1 \
+    && fm_shutdown_at_rest "$state" "${FM_HOME:-}"; then
+    FM_SUP_NEEDED=false
+    # shellcheck disable=SC2034 # Read by callers after sourcing.
+    FM_SUP_AT_REST=true
   fi
 
   beat="$state/.last-watcher-beat"

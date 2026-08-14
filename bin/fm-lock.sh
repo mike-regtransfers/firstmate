@@ -5,6 +5,15 @@
 # PID of any one tool call, which is dead moments after it is written.
 # Usage: fm-lock.sh           acquire; exit 1 unless ownership is verified
 #        fm-lock.sh status    print holder and liveness; always exits 0
+#        fm-lock.sh release   release a lock THIS session owns; exit 1 if the
+#                             lock is held by another session or cannot be
+#                             removed. A free lock is already released, so that
+#                             is reported and exits 0. Used by the deliberate
+#                             clean shutdown (bin/fm-shutdown.sh) so the next
+#                             session starts with no lock to reclaim, which is
+#                             also what keeps every harness-side automatic
+#                             watcher arm inert until a session takes the helm
+#                             again.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,6 +39,33 @@ if [ "${1:-}" = "status" ]; then
     exit 0
   }
   if fm_harness_pid_alive "$old"; then echo "lock: held by live harness pid $old"; else echo "lock: stale (pid $old dead or not a harness)"; fi
+  exit 0
+fi
+
+if [ "${1:-}" = "release" ]; then
+  if [ ! -e "$LOCK" ] && [ ! -L "$LOCK" ]; then
+    echo "lock: already free"
+    exit 0
+  fi
+  if [ ! -f "$LOCK" ] || [ -L "$LOCK" ]; then
+    echo "error: session lock is not a regular file; leaving it untouched" >&2
+    exit 1
+  fi
+  held=$(cat "$LOCK" 2>/dev/null) || {
+    echo "error: session lock is unreadable; leaving it untouched" >&2
+    exit 1
+  }
+  # Ownership by ancestry membership, the same test every other lock consumer
+  # applies: a lock another live session holds is never ours to remove.
+  if ! fm_session_lock_owned_by_self "$STATE" && fm_harness_pid_alive "$held"; then
+    echo "error: session lock is held by another live firstmate session (pid $held); leaving it untouched" >&2
+    exit 1
+  fi
+  if ! rm -f "$LOCK" 2>/dev/null || [ -e "$LOCK" ]; then
+    echo "error: cannot release session lock $LOCK" >&2
+    exit 1
+  fi
+  echo "lock released: was pid $held"
   exit 0
 fi
 
